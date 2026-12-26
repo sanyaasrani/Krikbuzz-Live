@@ -37,7 +37,7 @@ const server = http.createServer(app);
 
 // Client URL
 const CLIENT_URL =
-  process.env.CLIENT_URL || "http://localhost:5173";
+  process.env.CLIENT_URL || "https://krikbuzz-live-nine-sigma.vercel.app";
 
 // Initialize Socket.IO
 const io = new Server(server, {
@@ -71,6 +71,7 @@ const wss = new WebSocketServer({
 // Security middleware
 app.use(helmet());
 
+// Security middleware
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -78,8 +79,8 @@ app.use(
         ...helmet.contentSecurityPolicy.getDefaultDirectives(),
         connectSrc: [
           "'self'",
-          "http://localhost:5000",
-          "ws://localhost:5000"
+          "https://krikbuzz-live-h9ce.onrender.com",
+          "wss://krikbuzz-live-h9ce.onrender.com"
         ]
       }
     }
