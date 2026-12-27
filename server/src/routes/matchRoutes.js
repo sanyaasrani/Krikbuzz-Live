@@ -17,9 +17,9 @@ const {
 } = require("../services/matchService");
 
 const {
-  fetchMatches
+  fetchMatches,
+  fetchMatchLiveData
 } = require("../services/cricketApiService");
-
 // ============================================
 // MATCH ROUTER FACTORY
 // ============================================
@@ -75,6 +75,52 @@ const createMatchRouter = (io) => {
       });
     }
   });
+
+  // GET /api/matches/:id/live-data
+// Fetch details only for currently live matches.
+router.get("/:id/live-data", async (req, res) => {
+  try {
+    const matchId = String(req.params.id);
+
+    const liveData = await fetchMatches("live");
+
+    const liveMatches = [];
+
+    for (const typeGroup of liveData.typeMatches || []) {
+      for (const seriesGroup of typeGroup.seriesMatches || []) {
+        const wrapper = seriesGroup.seriesAdWrapper;
+
+        for (const item of wrapper?.matches || []) {
+          if (item.matchInfo) {
+            liveMatches.push(item);
+          }
+        }
+      }
+    }
+
+    const isLive = liveMatches.some(
+      (item) => String(item.matchInfo.matchId) === matchId
+    );
+
+    if (!isLive) {
+      return res.status(403).json({
+        message: "Predictions are available only for live matches."
+      });
+    }
+
+    const data = await fetchMatchLiveData(matchId);
+
+    return res.status(200).json(data);
+
+  } catch (error) {
+    console.error("Live match details error:", error.message);
+
+    return res.status(502).json({
+      message: "Could not fetch live match details.",
+      error: error.message
+    });
+  }
+});
 
   // ============================================
   // GET /api/matches

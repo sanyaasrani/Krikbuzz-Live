@@ -326,7 +326,7 @@ const [leaderboardError, setLeaderboardError] = useState("");
   setPredictedRuns("");
   setPredictionLoading(true);
 
-  scrollToPanel("prediction-panel");
+  
 
 
   try {
@@ -457,6 +457,12 @@ useEffect(() => {
     localStorage.removeItem("activeFeature");
   }
 }, [activeFeature]);
+
+useEffect(() => {
+  if (!token) return;
+
+  openPredictions();
+}, [token, activeMatchId]);
 
 
 
