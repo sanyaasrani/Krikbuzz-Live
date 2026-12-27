@@ -13,7 +13,7 @@ const { WebSocketServer, WebSocket } = require("ws");
 // Routes
 const chatRoutes = require("./routes/chatRoutes");
 const predictionRoutes = require("./routes/predictionRoutes");
-const matchRoutes = require("./routes/matchRoutes");
+const createMatchRouter = require("./routes/matchRoutes");
 const authRoutes = require("./routes/authRoutes");
 
 // Services
@@ -100,7 +100,7 @@ app.use(express.json());
 // API routes
 app.use("/api/auth", authRoutes);
 
-app.use("/api/matches", matchRoutes);
+app.use("/api/matches", createMatchRouter(io));
 
 app.use("/api/predictions", predictionRoutes);
 
@@ -139,48 +139,59 @@ io.on("connection", (socket) => {
   console.log("Fan connected:", socket.id);
 
   // Join match room and replay missed balls
-  socket.on("join-match", async ({ matchId, since = 0 } = {}) => {
-    if (
-      typeof matchId !== "string" ||
-      !Number.isSafeInteger(since) ||
-      since < 0
-    ) {
+  
+socket.on("join-match", async ({ matchId, since = 0 } = {}) => {
+  if (
+    typeof matchId !== "string" ||
+    !Number.isSafeInteger(since) ||
+    since < 0
+  ) {
+    socket.emit("match-error", {
+      message: "Invalid match subscription"
+    });
+    return;
+  }
+
+  const room = `match:${matchId}`;
+  socket.join(room);
+
+  try {
+    const Match = require("./models/Match");
+    const Ball = require("./models/Ball");
+
+    const match = await Match.findOne({ matchId }).lean();
+
+    if (!match) {
       socket.emit("match-error", {
-        message: "Invalid match subscription"
+        message: "Match not found"
       });
       return;
     }
 
-    const room = `match:${matchId}`;
+    const currentCycle = Number(match.cycle || 1);
 
-    socket.join(room);
+    const missedBalls = await Ball.find({
+      matchId,
+      cycle: currentCycle,
+      seq: { $gt: since }
+    })
+      .sort({ seq: 1 })
+      .limit(500)
+      .lean();
 
-    try {
-      const Ball = require("./models/Ball");
+    socket.emit("replay-complete", {
+      balls: missedBalls,
+      cycle: currentCycle
+    });
 
-      const missedBalls = await Ball.find({
-        matchId,
-        seq: { $gt: since }
-      })
-        .sort({ seq: 1 })
-        .limit(500)
-        .lean();
+  } catch (error) {
+    console.error("Socket.IO replay error:", error.message);
 
-      socket.emit("replay-complete", {
-        balls: missedBalls
-      });
-
-    } catch (error) {
-      console.error(
-        "Socket.IO replay error:",
-        error.message
-      );
-
-      socket.emit("match-error", {
-        message: "Could not replay missed balls"
-      });
-    }
-  });
+    socket.emit("match-error", {
+      message: "Could not replay missed balls"
+    });
+  }
+});
 
   socket.on("disconnect", (reason) => {
     console.log(
@@ -193,6 +204,7 @@ io.on("connection", (socket) => {
 });
 
 // Native WebSocket connection
+
 wss.on("connection", async (ws, req) => {
   const url = new URL(
     req.url,
@@ -229,13 +241,28 @@ wss.on("connection", async (ws, req) => {
   registerClient(ws);
 
   try {
+    const Match = require("./models/Match");
     const Ball = require("./models/Ball");
+
+    const match = await Match.findOne({
+      matchId
+    }).lean();
+
+    if (!match) {
+      ws.close(1008, "Match not found");
+      return;
+    }
+
+    // Set current match cycle before replay
+    ws.cycle = Number(match.cycle || 1);
 
     const missedBalls = await Ball.find({
       matchId,
+      cycle: ws.cycle,
       seq: { $gt: since }
     })
       .sort({ seq: 1 })
+      .limit(500)
       .lean();
 
     if (ws.readyState !== WebSocket.OPEN) return;
@@ -243,7 +270,7 @@ wss.on("connection", async (ws, req) => {
     finishReplay(ws, missedBalls);
 
     console.log(
-      `Replayed ${missedBalls.length} balls to ${matchId}`
+      `Replayed ${missedBalls.length} current-cycle balls to ${matchId}`
     );
 
   } catch (error) {

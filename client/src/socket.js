@@ -10,8 +10,7 @@ const socket = io(SOCKET_URL, {
   reconnection: true,
   reconnectionAttempts: Infinity,
   reconnectionDelay: 2000,
-  timeout: 10000,
-
+  timeout: 20000,
 });
 
 socket.on("connect", () => {

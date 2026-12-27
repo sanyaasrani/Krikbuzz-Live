@@ -1,6 +1,18 @@
 
 const mongoose = require("mongoose");
 
+const inningsScoreSchema = new mongoose.Schema(
+  {
+    innings: Number,
+    battingTeam: String,
+    runs: { type: Number, default: 0 },
+    wickets: { type: Number, default: 0 },
+    legalBalls: { type: Number, default: 0 },
+    totalBalls: { type: Number, default: 0 }
+  },
+  { _id: false }
+);
+
 const matchSchema = new mongoose.Schema(
   {
     matchId: {
@@ -8,61 +20,60 @@ const matchSchema = new mongoose.Schema(
       required: true,
       unique: true
     },
-
     title: {
       type: String,
       default: "India vs Australia"
     },
-
     teamA: {
       type: String,
       default: "India"
     },
-
     teamB: {
       type: String,
       default: "Australia"
     },
-
     status: {
       type: String,
       enum: ["live", "completed", "upcoming"],
       default: "live"
     },
-
-    innings: {
+    innings: { type: Number, default: 1 },
+    runs: { type: Number, default: 0 },
+    wickets: { type: Number, default: 0 },
+    legalBalls: { type: Number, default: 0 },
+    totalBalls: { type: Number, default: 0 },
+    lastSeq: { type: Number, default: 0 },
+    cycle: { type: Number, default: 1 },
+    inningsScores: {
+      type: [inningsScoreSchema],
+      default: []
+    },
+    target: {
       type: Number,
-      default: 1
+      default: null
+    },
+    result: {
+      type: String,
+      default: ""
     },
 
-    runs: {
-      type: Number,
-      default: 0
+    // Current batting state
+    striker: {
+      type: String,
+      default: null
     },
-
-    wickets: {
-      type: Number,
-      default: 0
+    nonStriker: {
+      type: String,
+      default: null
     },
-
-    legalBalls: {
+    nextBatterIndex: {
       type: Number,
-      default: 0
+      default: 2
     },
-
-    totalBalls: {
-      type: Number,
-      default: 0
-    },
-
-    lastSeq: {
-      type: Number,
-      default: 0
-    },
-    cycle: {
-  type: Number,
-  default: 1
-},
+    currentBowler: {
+      type: String,
+      default: null
+    }
   },
   { timestamps: true }
 );

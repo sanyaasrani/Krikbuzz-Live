@@ -1,14 +1,25 @@
+
 const clients = new Set();
 
 const sendBall = (ws, ball) => {
-  if (ws.readyState !== 1 || ball.seq <= ws.lastSeq) return;
+  if (ws.readyState !== 1) return;
+
+  // Ignore balls from previous match cycles
+  if (Number(ball.cycle || 1) !== Number(ws.cycle || 1)) {
+    return;
+  }
+
+  // Ignore duplicate or old deliveries
+  if (Number(ball.seq) <= Number(ws.lastSeq || 0)) {
+    return;
+  }
 
   ws.send(JSON.stringify({
     type: "ball",
     ...ball
   }));
 
-  ws.lastSeq = ball.seq;
+  ws.lastSeq = Number(ball.seq);
 };
 
 const registerClient = (ws) => {
@@ -23,7 +34,14 @@ const broadcastBall = (ball) => {
   const data = ball.toObject ? ball.toObject() : ball;
 
   clients.forEach((ws) => {
-    if (ws.readyState !== 1 || ws.matchId !== data.matchId) return;
+    if (ws.readyState !== 1) return;
+
+    if (ws.matchId !== data.matchId) return;
+
+    // Only broadcast current cycle deliveries
+    if (Number(ws.cycle || 1) !== Number(data.cycle || 1)) {
+      return;
+    }
 
     if (ws.replaying) {
       ws.pendingBalls.push(data);
@@ -34,11 +52,21 @@ const broadcastBall = (ball) => {
 };
 
 const finishReplay = (ws, replayedBalls) => {
-  // Send missed balls in sequence order first
-  replayedBalls.forEach((ball) => sendBall(ws, ball));
+  // Replay only current cycle deliveries
+  replayedBalls
+    .filter(
+      (ball) =>
+        Number(ball.cycle || 1) === Number(ws.cycle || 1)
+    )
+    .sort((a, b) => a.seq - b.seq)
+    .forEach((ball) => sendBall(ws, ball));
 
-  // Then send live balls received during replay
+  // Send only current cycle live deliveries received during replay
   ws.pendingBalls
+    .filter(
+      (ball) =>
+        Number(ball.cycle || 1) === Number(ws.cycle || 1)
+    )
     .sort((a, b) => a.seq - b.seq)
     .forEach((ball) => sendBall(ws, ball));
 
@@ -48,7 +76,8 @@ const finishReplay = (ws, replayedBalls) => {
   if (ws.readyState === 1) {
     ws.send(JSON.stringify({
       type: "replay-complete",
-      lastSeq: ws.lastSeq
+      lastSeq: ws.lastSeq,
+      cycle: ws.cycle
     }));
   }
 };
