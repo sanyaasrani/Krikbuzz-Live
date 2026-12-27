@@ -448,22 +448,7 @@ const scrollToPanel = (panelId) => {
   }, 300);
 };
 
- useEffect(() => {
-  if (!activeFeature) return;
-
-  const timer = setTimeout(() => {
-    const panel = document.getElementById("active-feature-panel");
-
-    if (panel) {
-      panel.scrollIntoView({
-        behavior: "smooth",
-        block: "center",
-      });
-    }
-  }, 100);
-
-  return () => clearTimeout(timer);
-}, [activeFeature]);
+ 
 
 useEffect(() => {
   if (activeFeature) {
@@ -474,12 +459,6 @@ useEffect(() => {
 }, [activeFeature]);
 
 
-useEffect(() => {
-  if (!token) return;
-
-  openPredictions();
-  openLeaderboard();
-}, [token, activeMatchId]);
 
 
   // Ask a question using live match context
@@ -678,7 +657,11 @@ useEffect(() => {
             {[{ id: "live", label: "Live" }, { id: "upcoming", label: "Upcoming" }, { id: "recent", label: "Recent" }].map((tab) => (
               <button key={tab.id} type="button" role="tab" aria-selected={matchTab === tab.id}
                 className={`match-tab ${matchTab === tab.id ? "active" : ""}`}
-                onClick={() => { setMatchTab(tab.id); setSelectedRealMatch(null); }}>
+                onClick={(e) => {
+  e.preventDefault();
+  setMatchTab(tab.id);
+  setSelectedRealMatch(null);
+}}>
                 {tab.label}
                 <span>{matchLists[tab.id].length}</span>
               </button>
