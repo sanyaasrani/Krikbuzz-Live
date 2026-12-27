@@ -68,18 +68,15 @@ async function fetchMatchLiveData(matchId) {
     throw new Error("Match ID is required");
   }
 
-  const [liveScore, miniScorecard, scorecard] = await Promise.all([
-    fetchApi(`/mcenter/v1/${matchId}/livescore`),
-    fetchApi(`/mcenter/v1/${matchId}/miniscorecard`),
-    fetchApi(`/mcenter/v1/${matchId}/scard`)
-  ]);
+  // Only one API call for now
+  const miniScorecard = await fetchApi(
+    `/mcenter/v1/${matchId}/miniscorecard`
+  );
 
   return {
     matchId: String(matchId),
     fetchedAt: new Date().toISOString(),
-    liveScore,
-    miniScorecard,
-    scorecard
+    miniScorecard
   };
 }
 
