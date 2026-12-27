@@ -293,7 +293,32 @@ const simulateOneBall = async (io) => {
     over
   );
 
-  const seq = (match.lastSeq || 0) + 1;
+  // Atomically reserve the next sequence number.
+// Only one simulator execution can reserve a given sequence.
+const previousLastSeq = match.lastSeq || 0;
+
+const reservedMatch = await Match.findOneAndUpdate(
+  {
+    _id: match._id,
+    cycle,
+    innings,
+    status: "live",
+    lastSeq: previousLastSeq
+  },
+  {
+    $inc: { lastSeq: 1 }
+  },
+  {
+    new: true
+  }
+);
+
+if (!reservedMatch) {
+  console.log("Another simulator reserved the next ball. Skipping.");
+  return null;
+}
+
+const seq = reservedMatch.lastSeq;
 
   const newBall = await Ball.create({
     matchId: MATCH_ID,
@@ -317,7 +342,6 @@ const simulateOneBall = async (io) => {
 
   match.runs += delivery.totalRuns;
   match.totalBalls += 1;
-  match.lastSeq = seq;
 
   if (delivery.isLegal) {
     match.legalBalls += 1;
