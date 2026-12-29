@@ -20,58 +20,55 @@ const authRoutes = require("./routes/authRoutes");
 const { initializeSocket } = require("./services/socketService");
 const { startDemoSimulator } = require("./services/matchService");
 
+const {
+  fetchMatchLiveData
+} = require("./services/cricketApiService");
+
 // Database
 const connectDB = require("./config/db");
 
-// DNS configuration
+// DNS
 dns.setServers([
   "8.8.8.8",
   "8.8.4.4"
 ]);
 
-// Initialize Express
 const app = express();
-
-// Create HTTP server
 const server = http.createServer(app);
 
-// Client URL
 const CLIENT_URL =
-  process.env.CLIENT_URL || "https://krikbuzz-live-nine-sigma.vercel.app";
+  process.env.CLIENT_URL ||
+  "https://krikbuzz-live-nine-sigma.vercel.app";
 
-// Initialize Socket.IO
+// Socket.IO
 const io = new Server(server, {
   cors: {
     origin: CLIENT_URL,
-    methods: ["GET", "POST"]
+    methods: ["GET", "POST"],
+    credentials: true
   },
   transports: ["polling", "websocket"],
   pingInterval: 25000,
   pingTimeout: 20000
 });
 
-// Initialize Socket.IO service
 initializeSocket(io);
 
-// Socket.IO engine error listener
 io.engine.on("connection_error", (err) => {
-  console.log("SOCKET ENGINE ERROR:", {
+  console.error("SOCKET ENGINE ERROR:", {
     code: err.code,
     message: err.message,
     context: err.context
   });
 });
 
-// Initialize native WebSocket
+// Native WebSocket
 const wss = new WebSocketServer({
   server,
   path: "/ws"
 });
 
-// Security middleware
-app.use(helmet());
-
-// Security middleware
+// Middleware
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -87,111 +84,155 @@ app.use(
   })
 );
 
-// CORS
 app.use(cors({
   origin: CLIENT_URL,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE"],
   credentials: true
 }));
 
-// Body parser
 app.use(express.json());
 
-// API routes
+// Routes
 app.use("/api/auth", authRoutes);
-
 app.use("/api/matches", createMatchRouter(io));
-
 app.use("/api/predictions", predictionRoutes);
-
 app.use("/api/chat", chatRoutes);
 
-// Prediction debug route
-app.get("/api/predictions/debug-test", (req, res) => {
-  console.log("Prediction debug-test route hit");
-
-  res.status(200).json({
-    message: "Prediction route area working!"
+// Health check
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "ok",
+    socketIO: true,
+    database: "connected"
   });
 });
 
-// Test route
 app.get("/test-route", (req, res) => {
   res.json({
     message: "Correct server.js is running!"
   });
 });
 
-// Health check
-app.get("/api/health", (req, res) => {
-  res.status(200).json({
-    status: "ok"
-  });
-});
-
-// Home route
 app.get("/", (req, res) => {
   res.send("Welcome to Krikbuzz Live API!");
 });
 
-// Socket.IO connection
+// Socket.IO connections
 io.on("connection", (socket) => {
   console.log("Fan connected:", socket.id);
 
-  // Join match room and replay missed balls
-  
-socket.on("join-match", async ({ matchId, since = 0 } = {}) => {
-  if (
-    typeof matchId !== "string" ||
-    !Number.isSafeInteger(since) ||
-    since < 0
-  ) {
-    socket.emit("match-error", {
-      message: "Invalid match subscription"
-    });
-    return;
-  }
+  // =====================================
+  // DEMO MATCH CHAT / BALL REPLAY
+  // =====================================
 
-  const room = `match:${matchId}`;
-  socket.join(room);
-
-  try {
-    const Match = require("./models/Match");
-    const Ball = require("./models/Ball");
-
-    const match = await Match.findOne({ matchId }).lean();
-
-    if (!match) {
+  socket.on("join-match", async ({ matchId, since = 0 } = {}) => {
+    if (
+      typeof matchId !== "string" ||
+      !Number.isSafeInteger(since) ||
+      since < 0
+    ) {
       socket.emit("match-error", {
-        message: "Match not found"
+        message: "Invalid match subscription"
       });
       return;
     }
 
-    const currentCycle = Number(match.cycle || 1);
+    socket.join(`match:${matchId}`);
 
-    const missedBalls = await Ball.find({
-      matchId,
-      cycle: currentCycle,
-      seq: { $gt: since }
-    })
-      .sort({ seq: 1 })
-      .limit(500)
-      .lean();
+    try {
+      const Match = require("./models/Match");
+      const Ball = require("./models/Ball");
 
-    socket.emit("replay-complete", {
-      balls: missedBalls,
-      cycle: currentCycle
-    });
+      const match = await Match.findOne({
+        matchId
+      }).lean();
 
-  } catch (error) {
-    console.error("Socket.IO replay error:", error.message);
+      if (!match) {
+        socket.emit("match-error", {
+          message: "Match not found"
+        });
+        return;
+      }
 
-    socket.emit("match-error", {
-      message: "Could not replay missed balls"
-    });
-  }
-});
+      const currentCycle = Number(match.cycle || 1);
+
+      const missedBalls = await Ball.find({
+        matchId,
+        cycle: currentCycle,
+        seq: { $gt: since }
+      })
+        .sort({ seq: 1 })
+        .limit(500)
+        .lean();
+
+      socket.emit("replay-complete", {
+        balls: missedBalls,
+        cycle: currentCycle
+      });
+
+    } catch (error) {
+      console.error("Replay error:", error.message);
+
+      socket.emit("match-error", {
+        message: "Could not replay missed balls"
+      });
+    }
+  });
+
+  // =====================================
+  // REAL CRICBUZZ MATCH SUBSCRIPTION
+  // =====================================
+
+  socket.on("watch-cricket-match", async (matchId) => {
+    if (!matchId || !/^\d+$/.test(String(matchId))) {
+      socket.emit("cricket-live-score-error", {
+        matchId: String(matchId || ""),
+        message: "Invalid Cricbuzz match ID"
+      });
+      return;
+    }
+
+    const id = String(matchId);
+
+    try {
+      socket.join(`cricket:${id}`);
+
+      console.log(
+        `Cricbuzz match subscription: ${id}`
+      );
+
+      // Fetch initial score through the shared cache.
+      const liveData = await fetchMatchLiveData(id);
+
+      if (socket.connected) {
+        socket.emit("cricket-live-score", liveData);
+      }
+
+    } catch (error) {
+      console.error(
+        "Cricbuzz score error:",
+        error.message
+      );
+
+      socket.emit("cricket-live-score-error", {
+        matchId: id,
+        message: error.message
+      });
+    }
+  });
+
+  // Unsubscribe from real match
+  socket.on("unwatch-cricket-match", (matchId) => {
+    if (!matchId) return;
+
+    const id = String(matchId);
+
+    socket.leave(`cricket:${id}`);
+
+    console.log(
+      `Stopped watching Cricbuzz match: ${id}`
+    );
+  });
 
   socket.on("disconnect", (reason) => {
     console.log(
@@ -203,7 +244,9 @@ socket.on("join-match", async ({ matchId, since = 0 } = {}) => {
   });
 });
 
-// Native WebSocket connection
+// =====================================
+// NATIVE WEBSOCKET
+// =====================================
 
 wss.on("connection", async (ws, req) => {
   const url = new URL(
@@ -253,7 +296,6 @@ wss.on("connection", async (ws, req) => {
       return;
     }
 
-    // Set current match cycle before replay
     ws.cycle = Number(match.cycle || 1);
 
     const missedBalls = await Ball.find({
@@ -270,7 +312,7 @@ wss.on("connection", async (ws, req) => {
     finishReplay(ws, missedBalls);
 
     console.log(
-      `Replayed ${missedBalls.length} current-cycle balls to ${matchId}`
+      `Replayed ${missedBalls.length} balls to ${matchId}`
     );
 
   } catch (error) {
@@ -285,10 +327,13 @@ wss.on("connection", async (ws, req) => {
   }
 });
 
-// Start server
+// =====================================
+// START SERVER
+// =====================================
+
 const PORT = process.env.PORT || 5000;
 
-const startServer = async () => {
+async function startServer() {
   try {
     await connectDB();
 
@@ -302,7 +347,7 @@ const startServer = async () => {
       console.log("MongoDB: Connected");
       console.log("----------------------------------");
 
-      // Start automatic demo match
+      // Preserve demo simulator
       startDemoSimulator(io);
     });
 
@@ -314,6 +359,6 @@ const startServer = async () => {
 
     process.exit(1);
   }
-};
+}
 
 startServer();

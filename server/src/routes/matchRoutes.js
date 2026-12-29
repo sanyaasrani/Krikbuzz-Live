@@ -18,20 +18,32 @@ const {
 
 const {
   fetchMatches,
-  fetchMatchLiveData
+  fetchMatchLiveData,
+  fetchMatchCommentary
 } = require("../services/cricketApiService");
-// ============================================
-// MATCH ROUTER FACTORY
-// ============================================
 
 const createMatchRouter = (io) => {
   const router = express.Router();
 
-  // ============================================
-  // REAL CRICKET API ROUTES
-  // ============================================
+  // Extract matches from the provider response
+  function extractMatches(data) {
+    const matches = [];
 
-  // GET /api/matches/live
+    for (const typeGroup of data.typeMatches || []) {
+      for (const seriesGroup of typeGroup.seriesMatches || []) {
+        const wrapper = seriesGroup.seriesAdWrapper;
+
+        for (const item of wrapper?.matches || []) {
+          if (item.matchInfo) matches.push(item);
+        }
+      }
+    }
+
+    return matches;
+  }
+
+  // REAL CRICKET API ROUTES
+
   router.get("/live", async (req, res) => {
     try {
       const data = await fetchMatches("live");
@@ -46,7 +58,6 @@ const createMatchRouter = (io) => {
     }
   });
 
-  // GET /api/matches/upcoming
   router.get("/upcoming", async (req, res) => {
     try {
       const data = await fetchMatches("upcoming");
@@ -61,7 +72,6 @@ const createMatchRouter = (io) => {
     }
   });
 
-  // GET /api/matches/recent
   router.get("/recent", async (req, res) => {
     try {
       const data = await fetchMatches("recent");
@@ -76,56 +86,124 @@ const createMatchRouter = (io) => {
     }
   });
 
-  // GET /api/matches/:id/live-data
-// Fetch details only for currently live matches.
-router.get("/:id/live-data", async (req, res) => {
-  try {
-    const matchId = String(req.params.id);
+  // REAL MATCH LIVE DATA
 
-    const liveData = await fetchMatches("live");
+  router.get("/:id/live-data", async (req, res) => {
+    try {
+      const id = String(req.params.id);
 
-    const liveMatches = [];
+      const liveData = await fetchMatches("live");
+      const provider = liveData.source || "cricbuzz";
 
-    for (const typeGroup of liveData.typeMatches || []) {
-      for (const seriesGroup of typeGroup.seriesMatches || []) {
-        const wrapper = seriesGroup.seriesAdWrapper;
+      const matches = extractMatches(liveData);
 
-        for (const item of wrapper?.matches || []) {
-          if (item.matchInfo) {
-            liveMatches.push(item);
-          }
-        }
+      const selectedMatch = matches.find(
+        (item) => String(item.matchInfo.matchId) === id
+      );
+
+      if (!selectedMatch) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected live match was not found."
+        });
       }
-    }
 
-    const isLive = liveMatches.some(
-      (item) => String(item.matchInfo.matchId) === matchId
-    );
+      const info = selectedMatch.matchInfo;
 
-    if (!isLive) {
-      return res.status(403).json({
-        message: "Predictions are available only for live matches."
+      // SportScore matches use their provider slug.
+      const providerMatchId =
+        provider === "sportscore"
+          ? info.secondarySlug || id
+          : id;
+
+      const score = await fetchMatchLiveData(providerMatchId, info);
+
+      return res.status(200).json({
+        success: true,
+        matchId: id,
+        matchInfo: info,
+        ...score,
+        source: score.source || provider,
+        isDemo: false
+      });
+
+    } catch (error) {
+      console.error("Live match details error:", error.message);
+
+      return res.status(502).json({
+        success: false,
+        message: "Could not fetch live match details.",
+        error: error.message
       });
     }
+  });
 
-    const data = await fetchMatchLiveData(matchId);
+  // REAL MATCH COMMENTARY
 
-    return res.status(200).json(data);
+  router.get("/:id/commentary", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { iid, tms } = req.query;
 
-  } catch (error) {
-    console.error("Live match details error:", error.message);
+      const liveData = await fetchMatches("live");
+      const provider = liveData.source || "cricbuzz";
 
-    return res.status(502).json({
-      message: "Could not fetch live match details.",
-      error: error.message
-    });
-  }
-});
+      const matches = extractMatches(liveData);
 
-  // ============================================
-  // GET /api/matches
-  // Get database matches
-  // ============================================
+      const selectedMatch = matches.find(
+        (item) => String(item.matchInfo.matchId) === String(id)
+      );
+
+      if (!selectedMatch) {
+        return res.status(404).json({
+          success: false,
+          message: "Selected live match was not found."
+        });
+      }
+
+      const info = selectedMatch.matchInfo;
+
+      // Cricbuzz requires innings ID.
+      if (provider === "cricbuzz" && !iid) {
+        return res.status(400).json({
+          success: false,
+          message: "Innings ID (iid) is required."
+        });
+      }
+
+      const commentaryMatchId =
+        provider === "sportscore"
+          ? info.secondarySlug || id
+          : id;
+
+      const commentary = await fetchMatchCommentary(
+  commentaryMatchId,
+  iid,
+  tms,
+  info
+);
+
+      return res.status(200).json({
+        success: true,
+        matchId: id,
+        inningsId: iid || null,
+        commentary,
+        source: commentary.source || provider,
+        isDemo: false
+      });
+
+    } catch (error) {
+      console.error("Commentary fetch error:", error.message);
+
+      return res.status(502).json({
+        success: false,
+        message: "Unable to fetch match commentary.",
+        error: error.message
+      });
+    }
+  });
+
+  // DATABASE MATCHES
 
   router.get("/", async (req, res) => {
     try {
@@ -134,6 +212,7 @@ router.get("/:id/live-data", async (req, res) => {
       });
 
       return res.status(200).json(matches);
+
     } catch (error) {
       console.error("Fetch matches error:", error);
 
@@ -143,114 +222,125 @@ router.get("/:id/live-data", async (req, res) => {
     }
   });
 
-  // ============================================
-  // POST /api/matches/ask
-  // Ask AI about demo match data
-  // ============================================
+  // ASK MATCH AI
 
   router.post("/ask", protect, async (req, res) => {
-  try {
-    const question =
-      typeof req.body.question === "string"
-        ? req.body.question.trim()
-        : "";
+    try {
+      const question =
+        typeof req.body.question === "string"
+          ? req.body.question.trim()
+          : "";
 
-    if (!question) {
-      return res.status(400).json({
-        message: "Please enter a question."
-      });
-    }
-
-    if (question.length > 300) {
-      return res.status(400).json({
-        message: "Question cannot exceed 300 characters."
-      });
-    }
-
-    const selected = req.body.matchData;
-    const info = selected?.matchInfo;
-
-    let matchContext;
-
-    if (info?.matchId) {
-      matchContext = {
-        matchId: String(info.matchId),
-        series: info.seriesName,
-        description: info.matchDesc,
-        format: info.matchFormat || info.matchType,
-        team1: info.team1?.teamName,
-        team2: info.team2?.teamName,
-        status: info.state,
-        statusTitle: info.stateTitle,
-        matchStatus: info.status,
-        venue: info.venueInfo?.ground,
-        city: info.venueInfo?.city,
-        startDate: info.startDate,
-        result: info.status,
-        score: selected.matchScore || null
-      };
-    } else {
-      // Backward compatibility for the demo match.
-      const match = await Match.findOne({
-        matchId: "demo"
-      }).lean();
-
-      if (!match) {
-        return res.status(404).json({
-          message: "Select a match first."
+      if (!question) {
+        return res.status(400).json({
+          message: "Please enter a question."
         });
       }
 
-      const recentBalls = await Ball.find({
-        matchId: "demo",
-        cycle: match.cycle || 1,
-        innings: match.innings
-      })
-        .sort({ seq: -1 })
-        .limit(18)
-        .lean();
+      if (question.length > 300) {
+        return res.status(400).json({
+          message: "Question cannot exceed 300 characters."
+        });
+      }
 
-      matchContext = {
-        match: match.title,
-        teamA: match.teamA,
-        teamB: match.teamB,
-        status: match.status,
-        currentScore: {
-          runs: match.runs,
-          wickets: match.wickets,
-          legalBalls: match.legalBalls
-        },
-        target: match.target,
-        result: match.result,
-        recentDeliveries: recentBalls.reverse()
-      };
+      const selected = req.body.matchData;
+      const info = selected?.matchInfo;
+
+      let matchContext;
+
+      if (info?.matchId) {
+  const liveScoreData = req.body.liveScoreData || null;
+  const realScorecard = req.body.realScorecard || null;
+
+  matchContext = {
+    matchId: String(info.matchId),
+
+    series: info.seriesName,
+    description: info.matchDesc,
+    format: info.matchFormat || info.matchType,
+
+    team1: info.team1?.teamName,
+    team2: info.team2?.teamName,
+
+    status: info.state,
+    statusTitle: info.stateTitle,
+    matchStatus: info.status,
+
+    venue: info.venueInfo?.ground,
+    city: info.venueInfo?.city,
+    startDate: info.startDate,
+    result: info.status,
+
+    score: selected.matchScore || null,
+
+    liveData: liveScoreData
+      ? {
+          source: liveScoreData.source,
+          fetchedAt: liveScoreData.fetchedAt,
+          miniScorecard: liveScoreData.miniScorecard || null,
+        }
+      : null,
+
+    scorecard: realScorecard || null,
+  };
+} else {
+        const match = await Match.findOne({
+          matchId: "demo"
+        }).lean();
+
+        if (!match) {
+          return res.status(404).json({
+            message: "Select a match first."
+          });
+        }
+
+        const recentBalls = await Ball.find({
+          matchId: "demo",
+          cycle: match.cycle || 1,
+          innings: match.innings
+        })
+          .sort({ seq: -1 })
+          .limit(18)
+          .lean();
+
+        matchContext = {
+          match: match.title,
+          teamA: match.teamA,
+          teamB: match.teamB,
+          status: match.status,
+          currentScore: {
+            runs: match.runs,
+            wickets: match.wickets,
+            legalBalls: match.legalBalls
+          },
+          target: match.target,
+          result: match.result,
+          recentDeliveries: recentBalls.reverse()
+        };
+      }
+
+      const answer = await answerMatchQuestion(
+        question,
+        matchContext
+      );
+
+      return res.status(200).json({
+        question,
+        answer,
+        matchId: matchContext.matchId || "demo"
+      });
+
+    } catch (error) {
+      console.error("Ask Match AI error:", error);
+
+      return res.status(500).json({
+        message: "Could not generate match answer.",
+        error: error.message
+      });
     }
+  });
 
-    const answer = await answerMatchQuestion(
-      question,
-      matchContext
-    );
-
-    return res.status(200).json({
-      question,
-      answer,
-      matchId: matchContext.matchId || "demo"
-    });
-
-  } catch (error) {
-    console.error("Ask Match AI error:", error);
-
-    return res.status(500).json({
-      message: "Could not generate match answer.",
-      error: error.message
-    });
-  }
-});
-
-  // ============================================
-  // GET /api/matches/:id/scorecard
-  // Complete batting and bowling scorecard
-  // ============================================
+  // DEMO SCORECARD
 
   router.get("/:id/scorecard", async (req, res) => {
     try {
@@ -337,13 +427,8 @@ router.get("/:id/live-data", async (req, res) => {
 
           totalRuns += ball.totalRuns || 0;
 
-          if (ball.isWicket) {
-            totalWickets += 1;
-          }
-
-          if (ball.isLegal !== false) {
-            legalBalls += 1;
-          }
+          if (ball.isWicket) totalWickets += 1;
+          if (ball.isLegal !== false) legalBalls += 1;
 
           if (!battingMap.has(batterName)) {
             battingMap.set(batterName, {
@@ -373,19 +458,13 @@ router.get("/:id/live-data", async (req, res) => {
 
           batter.runs += ball.runs || 0;
 
-          // A wide does not count as a ball faced.
-          if (ball.extraType !== "wide") {
-            batter.balls += 1;
-          }
+          if (ball.extraType !== "wide") batter.balls += 1;
 
           if (ball.runs === 4) batter.fours += 1;
           if (ball.runs === 6) batter.sixes += 1;
 
-          if (ball.isLegal !== false) {
-            bowler.legalBalls += 1;
-          }
+          if (ball.isLegal !== false) bowler.legalBalls += 1;
 
-          // Byes and leg-byes are not charged to the bowler.
           const bowlerRuns =
             ball.extraType === "bye" ||
             ball.extraType === "leg-bye"
@@ -430,29 +509,18 @@ router.get("/:id/live-data", async (req, res) => {
           extras.byes +
           extras.legByes;
 
-        const batting = Array.from(
-          battingMap.values()
-        ).map((player) => ({
+        const batting = Array.from(battingMap.values()).map((player) => ({
           ...player,
           strikeRate: player.balls
-            ? Number(
-                ((player.runs / player.balls) * 100).toFixed(2)
-              )
+            ? Number(((player.runs / player.balls) * 100).toFixed(2))
             : 0
         }));
 
-        const bowling = Array.from(
-          bowlingMap.values()
-        ).map((player) => ({
+        const bowling = Array.from(bowlingMap.values()).map((player) => ({
           ...player,
           overs: `${Math.floor(player.legalBalls / 6)}.${player.legalBalls % 6}`,
           economy: player.legalBalls
-            ? Number(
-                (
-                  player.runs /
-                  (player.legalBalls / 6)
-                ).toFixed(2)
-              )
+            ? Number((player.runs / (player.legalBalls / 6)).toFixed(2))
             : 0
         }));
 
@@ -479,6 +547,7 @@ router.get("/:id/live-data", async (req, res) => {
         result: match.result,
         innings
       });
+
     } catch (error) {
       console.error("Scorecard error:", error);
 
@@ -488,10 +557,7 @@ router.get("/:id/live-data", async (req, res) => {
     }
   });
 
-  // ============================================
-  // POST /api/matches/:id/reset
-  // Reset demo match
-  // ============================================
+  // DEMO RESET
 
   router.post("/:id/reset", protect, async (req, res) => {
     try {
@@ -505,13 +571,13 @@ router.get("/:id/live-data", async (req, res) => {
 
       const match = await resetDemoMatch();
 
-      // Restart simulator with Socket.IO instance.
       await startDemoSimulator(io);
 
       return res.status(200).json({
         message: "New match started successfully!",
         match
       });
+
     } catch (error) {
       console.error("Reset match error:", error);
 
@@ -522,10 +588,7 @@ router.get("/:id/live-data", async (req, res) => {
     }
   });
 
-  // ============================================
-  // GET /api/matches/:id/balls
-  // Get balls from current match cycle only
-  // ============================================
+  // DEMO BALLS
 
   router.get("/:id/balls", async (req, res) => {
     try {
@@ -563,6 +626,7 @@ router.get("/:id/live-data", async (req, res) => {
         match,
         cycle: currentCycle
       });
+
     } catch (error) {
       console.error("Load match balls error:", error);
 

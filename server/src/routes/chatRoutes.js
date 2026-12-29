@@ -13,8 +13,16 @@ const { broadcastChatMessage } = require("../services/socketService");
 // GET /api/chat
 router.get("/", protect, async (req, res) => {
   try {
+    const matchId = String(req.query.matchId || "");
+
+    if (!matchId) {
+      return res.status(400).json({
+        message: "Match ID is required",
+      });
+    }
+
     const messages = await Chat.find({
-      matchId: "demo",
+      matchId,
       status: "visible",
     })
       .populate("userId", "name")
@@ -70,6 +78,14 @@ router.post(
     try {
       console.log("Chat request received.");
 
+      const matchId = String(req.body.matchId || "");
+
+if (!matchId) {
+  return res.status(400).json({
+    message: "Match ID is required",
+  });
+}
+
       const userId =
         req.user.userId || req.user.id || req.user._id;
 
@@ -100,7 +116,7 @@ router.post(
 
       // 5. Save approved message
       const chatMessage = await Chat.create({
-        matchId: "demo",
+        matchId,
         userId,
         message: req.chatMessage,
         status: "visible",
@@ -110,7 +126,7 @@ router.post(
         .populate("userId", "name");
 
         // Broadcast approved message to all fans in the match room
-        broadcastChatMessage("demo", savedMessage);
+        broadcastChatMessage(matchId, savedMessage);
 
       return res.status(201).json({
         message: "Chat message sent successfully",

@@ -58,15 +58,72 @@ function matchScoreText(matchInfo) {
   }).filter(Boolean).join("  ·  ");
 }
 
+
+function liveScoreText(payload) {
+  // SportScore response
+  if (payload?.source === "sportscore") {
+    const mini = payload?.miniScorecard || {};
+    const match = mini?.match || mini;
+
+    const home = match?.home || "";
+    const away = match?.away || "";
+
+    const homeScore = match?.homeScore || match?.home_score || "";
+    const awayScore = match?.awayScore || match?.away_score || "";
+
+    return [
+      homeScore ? `${home} ${homeScore}` : "",
+      awayScore ? `${away} ${awayScore}` : ""
+    ].filter(Boolean).join("  ·  ");
+  }
+
+  // Cricbuzz response
+  const mini = payload?.miniScorecard?.miniscore;
+  const innings = mini?.inningsscores?.inningsscore;
+
+  if (!Array.isArray(innings) || innings.length === 0) return "";
+
+  return innings.map((item) => {
+    const team = item?.batteamshortname || "";
+    const runs = item?.runs;
+    const wickets = item?.wickets;
+    const overs = item?.overs;
+
+    if (runs == null) return "";
+
+    return `${team ? `${team} ` : ""}${runs}/${wickets ?? 0}${overs != null ? ` (${overs} ov)` : ""}`;
+  }).filter(Boolean).join("  ·  ");
+}
+
 function App() {
   const [matchTab, setMatchTab] = useState("live");
   const [matchLists, setMatchLists] = useState({ live: [], upcoming: [], recent: [] });
   const [matchListLoading, setMatchListLoading] = useState(true);
   const [matchListError, setMatchListError] = useState("");
   const [selectedRealMatch, setSelectedRealMatch] = useState(null);
+  const [realScorecard, setRealScorecard] = useState(null);
+  const [liveScoreData, setLiveScoreData] = useState(null);
+  const [liveScoreLoading, setLiveScoreLoading] = useState(false);
+  const [liveScoreError, setLiveScoreError] = useState("");
   // Use the selected Cricbuzz match ID for chat, predictions and AI.
   // The demo ID is only a fallback until a visitor selects a real match.
   const activeMatchId = String(selectedRealMatch?.matchInfo?.matchId || "demo");
+  const matchInfo = selectedRealMatch?.matchInfo || {};
+
+const matchState = String(
+  matchInfo.state || ""
+).toLowerCase();
+
+const matchStatus = String(
+  matchInfo.status || matchInfo.stateTitle || ""
+).toLowerCase();
+
+const isSelectedMatchLive =
+  (matchState === "in progress" || matchState === "live") &&
+  !matchStatus.includes("end of day") &&
+  !matchStatus.includes("completed") &&
+  !matchStatus.includes("finished") &&
+  !matchStatus.includes("abandoned");
 
   const [balls, setBalls] = useState([]);
   const [match, setMatch] = useState(null);
@@ -117,6 +174,10 @@ const [leaderboardLoading, setLeaderboardLoading] = useState(false);
 const [leaderboardError, setLeaderboardError] = useState("");
 
   // Ask the Match AI states
+  // Real match commentary states
+const [realCommentary, setRealCommentary] = useState([]);
+const [commentaryLoading, setCommentaryLoading] = useState(false);
+const [commentaryError, setCommentaryError] = useState("");
   const [askQuestion, setAskQuestion] = useState("");
   const [askAnswer, setAskAnswer] = useState("");
   const [askError, setAskError] = useState("");
@@ -139,6 +200,104 @@ const [leaderboardError, setLeaderboardError] = useState("");
     });
   };
 
+
+  // Load the demo simulator separately from real Cricbuzz matches.
+  useEffect(() => {
+    let cancelled = false;
+    let lastSeq = 0;
+    let scorecardTimer;
+    let joinRoom;
+
+    const refreshScorecard = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/matches/demo/scorecard`);
+        if (!response.ok) throw new Error("Could not load demo scorecard");
+        const data = await response.json();
+        if (!cancelled) {
+          setScorecard(data);
+          setScorecardError("");
+        }
+      } catch (err) {
+        if (!cancelled) setScorecardError(err.message || "Demo scorecard unavailable");
+      } finally {
+        if (!cancelled) setScorecardLoading(false);
+      }
+    };
+
+    const handleBall = (ball) => {
+      if (cancelled || !ball) return;
+      const seq = Number(ball.seq || 0);
+      if (!seq || seq <= lastSeq) return;
+      lastSeq = seq;
+      setBalls([ball]);
+      if (ball.matchState) {
+        setMatch((previous) => ({ ...(previous || {}), ...ball.matchState }));
+      }
+      // The demo scorecard is local MongoDB data, not a RapidAPI request.
+      refreshScorecard();
+    };
+
+    const handleReplay = (payload) => {
+      if (cancelled) return;
+      const replayBalls = payload?.balls || [];
+      if (!replayBalls.length) return;
+      const latest = replayBalls.reduce((best, item) =>
+        Number(item.seq || 0) > Number(best?.seq || 0) ? item : best, null);
+      if (latest) {
+        lastSeq = Math.max(lastSeq, Number(latest.seq || 0));
+        setBalls([latest]);
+      }
+    };
+
+    const loadDemoMatch = async () => {
+      try {
+        const response = await fetch(`${API_URL}/api/matches/demo/balls?since=0`);
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || "Could not load demo match");
+        if (cancelled) return;
+
+        const initialBalls = data.balls || [];
+        const latest = initialBalls.reduce((best, item) =>
+          Number(item.seq || 0) > Number(best?.seq || 0) ? item : best, null);
+        lastSeq = Number(latest?.seq || 0);
+        setBalls(latest ? [latest] : []);
+        setMatch(data.match || null);
+        setLoading(false);
+        setError("");
+
+        await refreshScorecard();
+        if (cancelled) return;
+
+        joinRoom = () => {
+          socket.emit("join-match", { matchId: "demo", since: lastSeq });
+        };
+        socket.on("connect", joinRoom);
+        socket.on("ball", handleBall);
+        socket.on("replay-complete", handleReplay);
+        connectSocket();
+        if (socket.connected) joinRoom();
+
+        // Keep cumulative demo match totals fresh while the simulator runs.
+        scorecardTimer = setInterval(refreshScorecard, 10000);
+      } catch (err) {
+        if (!cancelled) {
+          setError(err.message || "Demo match unavailable");
+          setLoading(false);
+          setScorecardLoading(false);
+        }
+      }
+    };
+
+    loadDemoMatch();
+
+    return () => {
+      cancelled = true;
+      clearInterval(scorecardTimer);
+      socket.off("ball", handleBall);
+      socket.off("replay-complete", handleReplay);
+      if (joinRoom) socket.off("connect", joinRoom);
+    };
+  }, []);
 
   // Load real match listings from the backend. The backend cache protects the 200-call API quota.
   useEffect(() => {
@@ -167,10 +326,143 @@ const [leaderboardError, setLeaderboardError] = useState("");
       }
     };
     loadMatchList(matchTab);
-    // Refresh the backend-cached response periodically; this does not call RapidAPI on every refresh.
-    const timer = setInterval(() => loadMatchList(matchTab, false), 60 * 1000);
-    return () => { cancelled = true; clearInterval(timer); };
+    // Manual/tab-change loading only while the RapidAPI quota is disabled.
+    return () => { cancelled = true; };
   }, [matchTab]);
+
+  // Fetch the selected match's miniscorecard once when selection changes.
+  // No automatic polling: the RapidAPI free plan has a strict monthly request quota.
+   // Fetch selected real match scorecard
+  useEffect(() => {
+    const matchId = selectedRealMatch?.matchInfo?.matchId;
+
+    const inningsId =
+  liveScoreData?.miniScorecard?.miniscore?.inningsid ||
+  liveScoreData?.miniScorecard?.miniscore?.inningsId ||
+  liveScoreData?.miniScorecard?.miniscore?.batteamid ||
+  null;
+
+    if (!matchId || matchTab !== "live") {
+      setLiveScoreData(null);
+      setLiveScoreError("");
+      setLiveScoreLoading(false);
+      setRealScorecard(null);
+      return;
+    }
+
+    const controller = new AbortController();
+
+    setLiveScoreData(null);
+    setLiveScoreError("");
+    setLiveScoreLoading(true);
+    setRealScorecard(null);
+
+    fetch(
+      `${API_URL}/api/matches/${encodeURIComponent(matchId)}/live-data`,
+      {
+        signal: controller.signal,
+      }
+    )
+      .then(async (response) => {
+        const data = await response.json();
+
+        if (!response.ok) {
+          throw new Error(
+            data.message || "Live score unavailable"
+          );
+        }
+
+        return data;
+      })
+      .then((data) => {
+         console.log("LIVE SCORE API RESPONSE:", data);
+        setLiveScoreData(data);
+
+        // Save actual SportScore innings
+        if (data?.source === "sportscore") {
+          const scorecardData =
+            data?.miniScorecard?.scorecard || null;
+
+          setRealScorecard(scorecardData);
+        } else {
+          setRealScorecard(null);
+        }
+      })
+      .catch((err) => {
+        if (err.name !== "AbortError") {
+          setLiveScoreError(
+            err.message || "Live score unavailable"
+          );
+          setRealScorecard(null);
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setLiveScoreLoading(false);
+        }
+      });
+
+    return () => controller.abort();
+  }, [selectedRealMatch?.matchInfo?.matchId, matchTab]);
+
+  // Fetch real match ball-by-ball commentary
+useEffect(() => {
+  const matchId = selectedRealMatch?.matchInfo?.matchId;
+
+  if (!matchId || matchTab !== "live") {
+    setRealCommentary([]);
+    setCommentaryError("");
+    setCommentaryLoading(false);
+    return;
+  }
+
+  const controller = new AbortController();
+
+  const loadCommentary = async () => {
+    setCommentaryLoading(true);
+    setCommentaryError("");
+    setRealCommentary([]);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/matches/${encodeURIComponent(matchId)}/commentary`,
+        { signal: controller.signal }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(
+          data.message || data.error || "Commentary unavailable"
+        );
+      }
+
+      const commentaryData = data.commentary;
+
+      const items = Array.isArray(commentaryData)
+        ? commentaryData
+        : commentaryData?.commentary ||
+          commentaryData?.commLines ||
+          commentaryData?.commentaryList ||
+          [];
+
+      setRealCommentary(items);
+
+    } catch (err) {
+      if (err.name !== "AbortError") {
+        setCommentaryError(err.message || "Commentary unavailable");
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setCommentaryLoading(false);
+      }
+    }
+  };
+
+  loadCommentary();
+
+  return () => controller.abort();
+}, [selectedRealMatch?.matchInfo?.matchId, matchTab]);
 
   // The old demo-only WebSocket scoreboard and scorecard polling are disabled.
   // Real match listings are loaded from /api/matches/{live,upcoming,recent} above.
@@ -184,20 +476,27 @@ const [leaderboardError, setLeaderboardError] = useState("");
     try {
       const endpoint = authMode === "login" ? "login" : "signup";
 
-      const response = await fetch(`${API_URL}/api/auth/${endpoint}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(
-          authMode === "login"
-            ? { email, password }
-            : { name, email, password }
-        ),
-      });
+      const response = await fetch(
+        `${API_URL}/api/auth/${endpoint}`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(
+            authMode === "login"
+              ? { email, password }
+              : { name, email, password }
+          ),
+        }
+      );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.message || "Authentication failed");
+        throw new Error(
+          data.message || "Authentication failed"
+        );
       }
 
       localStorage.setItem("token", data.token);
@@ -215,60 +514,73 @@ const [leaderboardError, setLeaderboardError] = useState("");
 
   // Connect chat socket and load chat history after login
   useEffect(() => {
-    if (!token || !user) {
-      disconnectSocket();
-      setMessages([]);
-      return;
-    }
+  if (!token || !user) {
+    disconnectSocket();
+    setMessages([]);
+    return;
+  }
 
-    let active = true;
+  let active = true;
 
-    const loadChat = async () => {
-      try {
-        const response = await fetch(`${API_URL}/api/chat?matchId=${encodeURIComponent(activeMatchId)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+  // Clear previous match messages
+  setMessages([]);
+  setChatError("");
 
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.message || "Chat load failed");
+  const loadChat = async () => {
+    try {
+      const response = await fetch(
+        `${API_URL}/api/chat?matchId=${encodeURIComponent(activeMatchId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
 
-        if (active) setMessages(data.messages || []);
-      } catch (err) {
-        if (active) setChatError(err.message);
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Chat load failed");
       }
-    };
 
-    const joinRoom = () => {
-      setConnected(true);
-      socket.emit("join-match", {
-        matchId: activeMatchId,
-        since: 0,
-      });
-    };
+      if (active) setMessages(data.messages || []);
+    } catch (err) {
+      if (active) setChatError(err.message);
+    }
+  };
 
-    const handleIncoming = (payload) => {
-      if (payload?.chat) addMessage(payload.chat);
-    };
-    const handleSocketDisconnect = () => setConnected(false);
+  const joinRoom = () => {
+    setConnected(true);
+    socket.emit("join-match", {
+      matchId: activeMatchId,
+      since: 0,
+    });
+  };
 
-    socket.on("connect", joinRoom);
-    socket.on("new-chat-message", handleIncoming);
-    socket.on("disconnect", handleSocketDisconnect);
+  const handleIncoming = (payload) => {
+    if (payload?.chat) addMessage(payload.chat);
+  };
 
-    connectSocket();
+  const handleSocketDisconnect = () => setConnected(false);
 
-    if (socket.connected) joinRoom();
+  socket.on("connect", joinRoom);
+  socket.on("new-chat-message", handleIncoming);
+  socket.on("disconnect", handleSocketDisconnect);
 
-    loadChat();
+  connectSocket();
 
-    return () => {
-  active = false;
+  if (socket.connected) joinRoom();
 
-  socket.off("connect", joinRoom);
-  socket.off("new-chat-message", handleIncoming);
+  loadChat();
 
-};
-  }, [token, user, activeMatchId]);
+  return () => {
+    active = false;
+
+    socket.off("connect", joinRoom);
+    socket.off("new-chat-message", handleIncoming);
+    socket.off("disconnect", handleSocketDisconnect);
+  };
+}, [token, user, activeMatchId]);
 
   const logout = () => {
     localStorage.removeItem("token");
@@ -319,125 +631,133 @@ const [leaderboardError, setLeaderboardError] = useState("");
   };
 
   const openPredictions = async () => {
-  setActiveFeature("predictions");
-  setPredictionError("");
-  setPredictionSuccess("");
-  setPredictionData(null);
-  setPredictedRuns("");
-  setPredictionLoading(true);
+    setActiveFeature("predictions");
+    setPredictionError("");
+    setPredictionSuccess("");
+    setPredictionData(null);
+    setPredictedRuns("");
 
-  
+    if (!token) {
+      setPredictionError("Please login first to make a prediction.");
+      return;
+    }
 
+    if (!isSelectedMatchLive) {
+      setPredictionError("Predictions are available only for live matches.");
+      return;
+    }
 
-  try {
-    const response = await fetch(
-      `${API_URL}/api/predictions/next?matchId=${activeMatchId}`,
-      {
+    setPredictionLoading(true);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/predictions/next?matchId=${encodeURIComponent(activeMatchId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Could not load prediction.");
+      }
+
+      setPredictionData(data);
+
+      if (data.existingPrediction) {
+        setPredictedRuns(String(data.existingPrediction.predictedRuns));
+      }
+    } catch (err) {
+      setPredictionError(err.message || "Could not load prediction.");
+    } finally {
+      setPredictionLoading(false);
+    }
+  };
+
+  const submitPrediction = async () => {
+    if (!token) {
+      setPredictionError("Please login first to submit a prediction.");
+      return;
+    }
+
+    if (!isSelectedMatchLive) {
+      setPredictionError("Predictions are available only for live matches.");
+      return;
+    }
+
+    const runs = Number(predictedRuns);
+
+    if (predictedRuns === "" || !Number.isInteger(runs) || runs < 0 || runs > 36) {
+      setPredictionError("Enter a valid prediction between 0 and 36.");
+      return;
+    }
+
+    setPredictionLoading(true);
+    setPredictionError("");
+    setPredictionSuccess("");
+
+    try {
+      const response = await fetch(`${API_URL}/api/predictions`, {
+        method: "POST",
         headers: {
+          "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
+        body: JSON.stringify({
+          matchId: activeMatchId,
+          predictedRuns: runs,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.message || "Prediction submission failed.");
       }
-    );
 
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.message || "Could not load prediction.");
+      setPredictionSuccess("Your prediction has been submitted!");
+      await openPredictions();
+    } catch (err) {
+      setPredictionError(err.message || "Prediction submission failed.");
+    } finally {
+      setPredictionLoading(false);
     }
+  };
 
-    setPredictionData(data);
+  const openLeaderboard = async () => {
+    setActiveFeature("leaderboard");
+    setLeaderboardError("");
+    setLeaderboard([]);
+    setLeaderboardLoading(true);
 
-    if (data.existingPrediction) {
-      setPredictedRuns(
-        String(data.existingPrediction.predictedRuns)
+    scrollToPanel("leaderboard-panel");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/predictions/leaderboard?matchId=${encodeURIComponent(activeMatchId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
       );
-    }
-  } catch (err) {
-    setPredictionError(err.message);
-  } finally {
-    setPredictionLoading(false);
-  }
-};
-const submitPrediction = async () => {
-  if (!token) {
-    setPredictionError("Please login first to submit a prediction.");
-    return;
-  }
 
-  const runs = Number(predictedRuns);
+      const data = await response.json();
 
-  if (predictedRuns === "" || !Number.isInteger(runs) || runs < 0 || runs > 36) {
-    setPredictionError("Enter a valid prediction between 0 and 36.");
-    return;
-  }
-
-  setPredictionLoading(true);
-  setPredictionError("");
-  setPredictionSuccess("");
-
-  try {
-    const response = await fetch(`${API_URL}/api/predictions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        matchId: activeMatchId,
-        predictedRuns: runs,
-      }),
-    });
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.message || "Prediction submission failed.");
-    }
-
-    setPredictionSuccess("Your prediction has been submitted!");
-    await openPredictions();
-  } catch (err) {
-    setPredictionError(err.message);
-  } finally {
-    setPredictionLoading(false);
-  }
-};
-
-const openLeaderboard = async () => {
-  setActiveFeature("leaderboard");
-  setLeaderboardError("");
-  setLeaderboard([]);
-  setLeaderboardLoading(true);
-
-  scrollToPanel("leaderboard-panel");
-
-  try {
-    const response = await fetch(
-      `${API_URL}/api/predictions/leaderboard?matchId=${activeMatchId}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+      if (!response.ok) {
+        throw new Error(data.message || "Could not load leaderboard.");
       }
-    );
 
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(
-        data.message || "Could not load leaderboard."
-      );
+      setLeaderboard(Array.isArray(data) ? data : data.leaderboard || []);
+    } catch (err) {
+      setLeaderboardError(err.message || "Could not load leaderboard.");
+    } finally {
+      setLeaderboardLoading(false);
     }
-
-    setLeaderboard(
-      Array.isArray(data) ? data : data.leaderboard || []
-    );
-  } catch (err) {
-    setLeaderboardError(err.message);
-  } finally {
-    setLeaderboardLoading(false);
-  }
-};
+  };
 
 const scrollToPanel = (panelId) => {
   setTimeout(() => {
@@ -459,12 +779,16 @@ useEffect(() => {
 }, [activeFeature]);
 
 useEffect(() => {
-  if (!token) return;
+  if (!token || !isSelectedMatchLive) {
+    setPredictionData(null);
+    setPredictedRuns("");
+    setPredictionLoading(false);
+    setPredictionError("");
+    return;
+  }
 
   openPredictions();
-}, [token, activeMatchId]);
-
-
+}, [token, activeMatchId, isSelectedMatchLive]);
 
 
   // Ask a question using live match context
@@ -491,10 +815,12 @@ useEffect(() => {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          question,
-          matchId: activeMatchId,
-          matchData: selectedRealMatch,
-        }),
+  question,
+  matchId: activeMatchId,
+  matchData: selectedRealMatch,
+  liveScoreData,
+  realScorecard,
+}),
       });
 
       const data = await response.json();
@@ -585,12 +911,59 @@ useEffect(() => {
     return rows.sort((a, b) => Number(a.innings) - Number(b.innings));
   }, [match, stats.innings]);
 
-  const selectedScore = scorecard?.innings?.find(
-    (item) => item.innings === selectedInnings
-  );
+
+  // Real SportScore innings
+const realInnings = realScorecard?.innings || [];
+
+const selectedRealScore = realInnings.find(
+  (item) => Number(item.inning) === Number(selectedInnings)
+);
+
+// Existing demo scorecard
+const selectedScore = scorecard?.innings?.find(
+  (item) => Number(item.innings) === Number(selectedInnings)
+);
+
+// Real match statistics from SportScore
+// Real match statistics from selected innings
+const realCurrentInnings = selectedRealScore;
+
+const realRuns = Number(
+  realCurrentInnings?.batting_runs ?? 0
+);
+
+const realBalls = Number(
+  realCurrentInnings?.batting_balls ?? 0
+);
+
+const realWickets = realCurrentInnings
+  ? Number(
+      realCurrentInnings.batting_wickets ??
+      realCurrentInnings.batting?.filter(
+        (player) => player.out
+      ).length ??
+      0
+    )
+  : 0;
+
+const realRunRate =
+  realBalls > 0
+    ? ((realRuns / realBalls) * 6).toFixed(2)
+    : "0.00";
+
+const displayedStats = selectedRealMatch
+  ? {
+      runs: realCurrentInnings ? realRuns : "--",
+      wickets: realCurrentInnings ? realWickets : "--",
+      runRate: realCurrentInnings ? realRunRate : "--",
+      legalBalls: realCurrentInnings ? realBalls : "--",
+    }
+  : stats;
+
+// Commentary shows only the newest delivery
+const recentBalls = balls;
 
   // Commentary shows only the newest delivery; cumulative totals come from match.
-  const recentBalls = balls;
 
   return (
     <div className="app">
@@ -656,7 +1029,12 @@ useEffect(() => {
               <p className="eyebrow">LIVE CRICKET DATA</p>
               <h2>Match Centre</h2>
             </div>
-            <span className="match-source-label">CRICBUZZ DATA</span>
+            <span className="match-source-label">
+  {liveScoreData?.source === "sportscore" ||
+  selectedRealMatch?.matchInfo?.provider === "sportscore"
+    ? "SPORTSCORE DATA"
+    : "CRICBUZZ DATA"}
+</span>
           </div>
 
           <div className="match-tabs" role="tablist" aria-label="Match categories">
@@ -708,7 +1086,11 @@ useEffect(() => {
                   <p className="eyebrow">SELECTED MATCH</p>
                   <h3>{info.team1?.teamName || "Team 1"} <span>vs</span> {info.team2?.teamName || "Team 2"}</h3>
                   <p className="selected-series">{info.seriesName || "Cricket match"} · {info.matchDesc || info.matchFormat || "Match"}</p>
-                  <div className="selected-match-score">{matchScoreText(info)}</div>
+                  <div className="selected-match-score">
+                    {liveScoreText(liveScoreData) || matchScoreText(info)}
+                    {liveScoreLoading ? <span className="score-fetch-note"> · Loading score…</span> : null}
+                    {!liveScoreLoading && liveScoreError ? <span className="score-fetch-note"> · {liveScoreError}</span> : null}
+                  </div>
                   <p className="selected-match-result">{info.status || info.stateTitle || info.state || "Status unavailable"}</p>
                   <div className="selected-match-meta">
                     <span><strong>Venue</strong>{info.venueInfo?.ground || "To be announced"}{info.venueInfo?.city ? `, ${info.venueInfo.city}` : ""}</span>
@@ -727,8 +1109,8 @@ useEffect(() => {
           <p className="match-data-note">Match listings are fetched through the backend cache. Refresh frequency is limited by the free API quota, so scores may not update ball by ball.</p>
         </section>
 
-        {false && match && (
-          <section className="panel interactive-panel scorecard-panel" aria-label="Match scorecard">
+        {match && !selectedRealMatch && (
+  <section className="panel interactive-panel scorecard-panel">
             <div className="panel-heading">
               <div>
                 <p className="eyebrow">MATCH SUMMARY</p>
@@ -768,156 +1150,370 @@ useEffect(() => {
           </section>
         )}
 
-        {/* Detailed player-wise scorecard */}
-        {false && <section className="panel interactive-panel detailed-scorecard">
-          <div className="panel-heading">
+        
+{/* Detailed player-wise scorecard */}
+
+<section className="panel interactive-panel detailed-scorecard">
+  <div className="panel-heading">
+    <div>
+      <p className="eyebrow">PLAYER STATISTICS</p>
+      <h2>Full Scorecard</h2>
+    </div>
+    <Trophy className="heading-icon" />
+  </div>
+
+  {selectedRealMatch ? (
+    !realScorecard ? (
+      <p className="empty-state">
+        {liveScoreLoading
+          ? "Loading real match scorecard..."
+          : "Real scorecard is not available from the current provider."}
+      </p>
+    ) : realInnings.length === 0 ? (
+      <p className="empty-state">
+        No innings scorecard data is available for this match.
+      </p>
+    ) : (
+      <>
+        <div className="scorecard-tabs">
+          {realInnings.map((inningsItem) => {
+            const inningsNumber = Number(inningsItem.inning);
+
+            const teamName =
+              inningsItem.batting_team ||
+              inningsItem.battingTeam ||
+              `Innings ${inningsNumber}`;
+
+            return (
+              <button
+                key={inningsNumber}
+                type="button"
+                className={
+                  Number(selectedInnings) === inningsNumber
+                    ? "scorecard-tab active"
+                    : "scorecard-tab"
+                }
+                onClick={() => setSelectedInnings(inningsNumber)}
+              >
+                {teamName}
+              </button>
+            );
+          })}
+        </div>
+
+        {!selectedRealScore ? (
+          <p className="empty-state">
+            Select an innings to view its scorecard.
+          </p>
+        ) : (
+          (() => {
+            const battingPlayers =
+              selectedRealScore.batting ||
+              selectedRealScore.batters ||
+              selectedRealScore.batsmen ||
+              [];
+
+            const bowlingPlayers =
+              selectedRealScore.bowling ||
+              selectedRealScore.bowlers ||
+              [];
+
+            const totalRuns = Number(
+              selectedRealScore.batting_runs || 0
+            );
+
+            const totalBalls = Number(
+              selectedRealScore.batting_balls || 0
+            );
+
+            const totalWickets =
+              selectedRealScore.batting_wickets ??
+              battingPlayers.filter((player) => player.out).length;
+
+            const totalExtras = Number(
+              selectedRealScore.extras || 0
+            );
+
+            const overs =
+              `${Math.floor(totalBalls / 6)}.${totalBalls % 6}`;
+
+            const teamName =
+              selectedRealScore.batting_team ||
+              selectedRealScore.battingTeam ||
+              `Innings ${selectedRealScore.inning}`;
+
+            return (
+              <>
+                <div className="detailed-score-heading">
+                  <div>
+                    <h3>{teamName}</h3>
+                    <p>
+                      {totalRuns}/{totalWickets}
+                      {" · "}{overs} overs
+                    </p>
+                  </div>
+                  <span>{totalExtras} Extras</span>
+                </div>
+
+                <div className="scorecard-table-wrapper">
+                  <h3 className="scorecard-section-title">
+                    Batting
+                  </h3>
+
+                  <table className="player-score-table">
+                    <thead>
+                      <tr>
+                        <th>Batter</th>
+                        <th>R</th>
+                        <th>B</th>
+                        <th>4s</th>
+                        <th>6s</th>
+                        <th>SR</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {battingPlayers.map((player, index) => (
+                        <tr key={`${player.name}-${index}`}>
+                          <td>
+                            <strong>{player.name || "Unknown"}</strong>
+                            <small className="dismissal">
+                              {player.out
+                                ? `Out · ${player.dismissal || "Dismissed"}`
+                                : "Not out"}
+                            </small>
+                          </td>
+                          <td>{player.runs ?? 0}</td>
+                          <td>{player.balls ?? 0}</td>
+                          <td>{player.fours ?? 0}</td>
+                          <td>{player.sixes ?? 0}</td>
+                          <td>
+                            {Number(player.sr || 0).toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {battingPlayers.length === 0 && (
+                    <p className="empty-state">
+                      Batting details are unavailable.
+                    </p>
+                  )}
+                </div>
+
+                <div className="scorecard-extras">
+                  <strong>Extras</strong>
+                  <span>{totalExtras}</span>
+                </div>
+
+                <div className="scorecard-total">
+                  <strong>Total</strong>
+                  <strong>
+                    {totalRuns}/{totalWickets} ({overs})
+                  </strong>
+                </div>
+
+                <div className="scorecard-table-wrapper bowling-table">
+                  <h3 className="scorecard-section-title">
+                    Bowling
+                  </h3>
+
+                  <table className="player-score-table">
+                    <thead>
+                      <tr>
+                        <th>Bowler</th>
+                        <th>O</th>
+                        <th>R</th>
+                        <th>W</th>
+                        <th>Eco</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {bowlingPlayers.map((player, index) => (
+                        <tr key={`${player.name}-${index}`}>
+                          <td>
+                            <strong>{player.name || "Unknown"}</strong>
+                          </td>
+                          <td>{player.overs ?? 0}</td>
+                          <td>{player.runs ?? 0}</td>
+                          <td>{player.wickets ?? 0}</td>
+                          <td>
+                            {Number(player.econ || 0).toFixed(2)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+
+                  {bowlingPlayers.length === 0 && (
+                    <p className="empty-state">
+                      Bowling details are unavailable.
+                    </p>
+                  )}
+                </div>
+              </>
+            );
+          })()
+        )}
+      </>
+    )
+  ) : scorecardLoading ? (
+    <p className="empty-state">Loading demo scorecard...</p>
+  ) : scorecardError ? (
+    <p className="chat-error">{scorecardError}</p>
+  ) : (
+    <>
+      <div className="scorecard-tabs">
+        {[1, 2].map((inningsNumber) => {
+          const inningsItem = scorecard?.innings?.find(
+            (item) => item.innings === inningsNumber
+          );
+
+          const teamName =
+            inningsItem?.battingTeam ||
+            (inningsNumber === 1 ? match?.teamA : match?.teamB) ||
+            `Innings ${inningsNumber}`;
+
+          return (
+            <button
+              key={inningsNumber}
+              type="button"
+              className={
+                selectedInnings === inningsNumber
+                  ? "scorecard-tab active"
+                  : "scorecard-tab"
+              }
+              onClick={() => setSelectedInnings(inningsNumber)}
+              disabled={!inningsItem}
+            >
+              {teamName}
+            </button>
+          );
+        })}
+      </div>
+
+      {!selectedScore ? (
+        <p className="empty-state">
+          Scorecard for this innings is not available yet.
+        </p>
+      ) : (
+        <>
+          <div className="detailed-score-heading">
             <div>
-              <p className="eyebrow">PLAYER STATISTICS</p>
-              <h2>Full Scorecard</h2>
+              <h3>{selectedScore.battingTeam}</h3>
+              <p>
+                {selectedScore.runs}/{selectedScore.wickets}
+                {" · "}{selectedScore.overs} overs
+              </p>
             </div>
-            <Trophy className="heading-icon" />
+            <span>{selectedScore.extras?.total || 0} Extras</span>
           </div>
 
-          {scorecardLoading ? (
-            <p className="empty-state">Loading player statistics...</p>
-          ) : scorecardError ? (
-            <p className="chat-error">{scorecardError}</p>
-          ) : (
-            <>
-              <div className="scorecard-tabs">
-                {[1, 2].map((inningsNumber) => {
-                  const inningsItem = scorecard?.innings?.find(
-                    (item) => item.innings === inningsNumber
-                  );
-                  const teamName = inningsItem?.battingTeam ||
-                    (inningsNumber === 1 ? match?.teamA : match?.teamB) ||
-                    `Innings ${inningsNumber}`;
+          <div className="scorecard-table-wrapper">
+            <h3 className="scorecard-section-title">Batting</h3>
+            <table className="player-score-table">
+              <thead>
+                <tr>
+                  <th>Batter</th>
+                  <th>R</th>
+                  <th>B</th>
+                  <th>4s</th>
+                  <th>6s</th>
+                  <th>SR</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(selectedScore.batting || []).map((player) => (
+                  <tr key={player.player}>
+                    <td>
+                      <strong>{player.player}</strong>
+                      <small className="dismissal">
+                        {player.out
+                          ? `Out · ${player.dismissal || "Dismissed"}`
+                          : "Not out"}
+                      </small>
+                    </td>
+                    <td>{player.runs}</td>
+                    <td>{player.balls}</td>
+                    <td>{player.fours}</td>
+                    <td>{player.sixes}</td>
+                    <td>
+                      {Number(player.strikeRate || 0).toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
 
-                  return (
-                    <button
-                      key={inningsNumber}
-                      type="button"
-                      className={selectedInnings === inningsNumber
-                        ? "scorecard-tab active"
-                        : "scorecard-tab"}
-                      onClick={() => setSelectedInnings(inningsNumber)}
-                      disabled={!inningsItem}
-                    >
-                      {teamName}
-                    </button>
-                  );
-                })}
-              </div>
+          <div className="scorecard-extras">
+            <strong>Extras</strong>
+            <span>{selectedScore.extras?.total || 0}</span>
+          </div>
 
-              {!selectedScore ? (
-                <p className="empty-state">Scorecard for this innings is not available yet.</p>
-              ) : (
-                <>
-                  <div className="detailed-score-heading">
-                    <div>
-                      <h3>{selectedScore.battingTeam}</h3>
-                      <p>
-                        {selectedScore.runs}/{selectedScore.wickets}
-                        {" · "}{selectedScore.overs} overs
-                      </p>
-                    </div>
-                    <span>{selectedScore.extras?.total || 0} Extras</span>
-                  </div>
+          <div className="scorecard-total">
+            <strong>Total</strong>
+            <strong>
+              {selectedScore.runs}/{selectedScore.wickets} ({selectedScore.overs})
+            </strong>
+          </div>
 
-                  <div className="scorecard-table-wrapper">
-                    <h3 className="scorecard-section-title">Batting</h3>
-                    <table className="player-score-table">
-                      <thead>
-                        <tr>
-                          <th>Batter</th><th>R</th><th>B</th>
-                          <th>4s</th><th>6s</th><th>SR</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {(selectedScore.batting || []).map((player) => (
-                          <tr key={player.player}>
-                            <td>
-                              <strong>{player.player}</strong>
-                              <small className="dismissal">
-                                {player.out
-                                  ? `Out · ${player.dismissal || "Dismissed"}`
-                                  : "Not out"}
-                              </small>
-                            </td>
-                            <td>{player.runs}</td>
-                            <td>{player.balls}</td>
-                            <td>{player.fours}</td>
-                            <td>{player.sixes}</td>
-                            <td>{Number(player.strikeRate || 0).toFixed(2)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <div className="scorecard-extras">
-                    <strong>Extras</strong>
-                    <span>
-                      {selectedScore.extras?.total || 0} (Wd: {selectedScore.extras?.wides || 0}
-                      {" · "}Nb: {selectedScore.extras?.noBalls || 0}
-                      {" · "}B: {selectedScore.extras?.byes || 0}
-                      {" · "}LB: {selectedScore.extras?.legByes || 0})
-                    </span>
-                  </div>
-
-                  <div className="scorecard-total">
-                    <strong>Total</strong>
-                    <strong>
-                      {selectedScore.runs}/{selectedScore.wickets} ({selectedScore.overs})
-                    </strong>
-                  </div>
-
-                  <div className="scorecard-table-wrapper bowling-table">
-                    <h3 className="scorecard-section-title">Bowling</h3>
-                    <table className="player-score-table">
-                      <thead>
-                        <tr><th>Bowler</th><th>O</th><th>R</th><th>W</th><th>Eco</th></tr>
-                      </thead>
-                      <tbody>
-                        {(selectedScore.bowling || []).map((player) => (
-                          <tr key={player.player}>
-                            <td><strong>{player.player}</strong></td>
-                            <td>{player.overs}</td>
-                            <td>{player.runs}</td>
-                            <td>{player.wickets}</td>
-                            <td>{Number(player.economy || 0).toFixed(2)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </>
-          )}
-        </section>}
+          <div className="scorecard-table-wrapper bowling-table">
+            <h3 className="scorecard-section-title">Bowling</h3>
+            <table className="player-score-table">
+              <thead>
+                <tr>
+                  <th>Bowler</th>
+                  <th>O</th>
+                  <th>R</th>
+                  <th>W</th>
+                  <th>Eco</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(selectedScore.bowling || []).map((player) => (
+                  <tr key={player.player}>
+                    <td><strong>{player.player}</strong></td>
+                    <td>{player.overs}</td>
+                    <td>{player.runs}</td>
+                    <td>{player.wickets}</td>
+                    <td>
+                      {Number(player.economy || 0).toFixed(2)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </>
+  )}
+</section>
 
         {error && <div className="error-message">{error}</div>}
 
-        {false && <section className="stats-grid">
+        {<section className="stats-grid">
           <div className="stat-card">
             <div className="stat-icon green"><Activity /></div>
-            <p>TOTAL RUNS</p><h2>{stats.runs}</h2>
+            <p>TOTAL RUNS</p><h2>{displayedStats.runs}</h2>
             <span>Current innings</span>
           </div>
           <div className="stat-card">
             <div className="stat-icon red"><Target /></div>
-            <p>WICKETS</p><h2>{stats.wickets}</h2>
+            <p>WICKETS</p><h2>{displayedStats.wickets}</h2>
             <span>Wickets fallen</span>
           </div>
           <div className="stat-card">
             <div className="stat-icon blue"><Radio /></div>
-            <p>RUN RATE</p><h2>{stats.runRate}</h2>
+            <p>RUN RATE</p><h2>{displayedStats.runRate}</h2>
             <span>Runs per over</span>
           </div>
           <div className="stat-card">
             <div className="stat-icon purple"><CircleDot /></div>
-            <p>TOTAL BALLS</p><h2>{stats.legalBalls}</h2>
+            <p>TOTAL BALLS</p><h2>{displayedStats.legalBalls}</h2>
             <span>Legal deliveries</span>
           </div>
         </section>}
@@ -925,42 +1521,58 @@ useEffect(() => {
         <p className="match-data-note">Note: Live / Upcoming / Recent listings use real cricket API data. Fan predictions and Ask the Match are still linked to the existing demo match until their backend is migrated to selected real match IDs.</p>
 
         <div className="content-grid">
-          {false && <section className="panel commentary" id="commentary">
-            <div className="panel-heading">
-              <div>
-                <p className="eyebrow">FOLLOW THE ACTION</p>
-                <h2>Ball by Ball</h2>
-              </div>
-              <span className="live-pill small"><span /> LIVE</span>
-            </div>
+          <section className="panel commentary" id="commentary">
+  <div className="panel-heading">
+    <div>
+      <p className="eyebrow">FOLLOW THE ACTION</p>
+      <h2>Ball by Ball</h2>
+    </div>
 
-            {loading ? (
-              <p className="empty-state">Loading deliveries...</p>
-            ) : recentBalls.length === 0 ? (
-              <p className="empty-state">Waiting for the first delivery...</p>
-            ) : (
-              <div className="ball-list">
-                {recentBalls.map((ball) => (
-                  <div className="ball-item" key={ball.seq}>
-                    <div className="ball-number">#{ball.seq}</div>
-                    <div className="ball-details">
-                      <strong>
-                        {ball.isWicket ? "WICKET!" : `${ball.totalRuns} RUNS`}
-                      </strong>
-                      <p>{ball.commentary || "A new delivery has been bowled!"}</p>
-                    </div>
-                    <span className={`ball-result ${
-                      ball.isWicket ? "wicket" :
-                      ball.totalRuns === 4 ? "four" :
-                      ball.totalRuns === 6 ? "six" : ""
-                    }`}>
-                      {ball.isWicket ? "W" : ball.totalRuns}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>}
+    {!selectedRealMatch && (
+      <span className="live-pill small">
+        <span /> LIVE
+      </span>
+    )}
+  </div>
+
+  {selectedRealMatch ? (
+    <p className="empty-state">
+      Live ball-by-ball commentary is not currently available
+      from the selected cricket data provider.
+    </p>
+  ) : loading ? (
+    <p className="empty-state">Loading deliveries...</p>
+  ) : recentBalls.length === 0 ? (
+    <p className="empty-state">
+      Waiting for the first delivery...
+    </p>
+  ) : (
+    <div className="ball-list">
+      {recentBalls.map((ball) => (
+        <div className="ball-item" key={ball.seq}>
+          <div className="ball-number">#{ball.seq}</div>
+
+          <div className="ball-details">
+            <strong>
+              {ball.isWicket ? "WICKET!" : `${ball.totalRuns} RUNS`}
+            </strong>
+            <p>
+              {ball.commentary || "A new delivery has been bowled!"}
+            </p>
+          </div>
+
+          <span className={`ball-result ${
+            ball.isWicket ? "wicket" :
+            ball.totalRuns === 4 ? "four" :
+            ball.totalRuns === 6 ? "six" : ""
+          }`}>
+            {ball.isWicket ? "W" : ball.totalRuns}
+          </span>
+        </div>
+      ))}
+    </div>
+  )}
+</section>
 
           <section className="panel features" id="features">
             <div className="panel-heading">
@@ -984,7 +1596,7 @@ useEffect(() => {
   </div>
   <div>
     <h3>Predictions</h3>
-    <p>Demo prediction feature (real-match integration pending).</p>
+    <p>Predict runs in the next over of a live match.</p>
   </div>
 </button>
             <button
@@ -1038,7 +1650,7 @@ useEffect(() => {
   </div>
 
   <p className="prediction-description">
-    How many runs will be scored in the upcoming over?
+    How many runs will be scored in the next over of this live match?
   </p>
 
   {predictionLoading && (
